@@ -26,6 +26,7 @@
         configureFlags = [
           "--enable-unicode-properties"
           "--enable-utf"
+          "--enable-jit"
         ];
       };
     in {
@@ -42,6 +43,7 @@
               pcre
             ];
             nimFlags = [
+              "--opt:speed"
               "-d:usePcre"
               "--define:pcreDll:${pcre}/lib/libpcre${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             ];

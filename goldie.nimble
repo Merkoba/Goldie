@@ -1,6 +1,6 @@
 # Package
 
-version       = "1.0.0"
+version       = "2.0.0"
 author        = "Auric Vente"
 description   = "Find text content recursively"
 license       = "GPL-3.0-only"

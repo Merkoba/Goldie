@@ -1,5 +1,11 @@
-import std/[algorithm, os, strutils, strformat, terminal, times, monotimes, nre, unicode]
+import std/[algorithm, atomics, cpuinfo, locks, monotimes, nre, os, strformat, strutils, terminal, times, unicode]
 import config
+
+when defined(posix):
+  import std/posix
+
+# C memchr for SIMD-accelerated byte scanning (NUL probe and newline search)
+proc c_memchr(s: pointer, c: cint, n: csize_t): pointer {.importc: "memchr", header: "<string.h>".}
 
 # Terminal ANSI Codes
 let blue = ansi_foreground_color_code(fgBlue)
@@ -9,9 +15,19 @@ let reverse = ansi_style_code(styleReverse)
 let bold = ansi_style_code(styleBright)
 let reset = ansiResetCode
 
-# Other constants
+# Constants
 const max_line_length = 200
 const binary_probe_size = 8192
+const file_batch_size = 32
+
+# Compile-time branchless ASCII lowercase lookup table
+const lower_lut: array[256, uint8] = block:
+  var t: array[256, uint8]
+
+  for b in 0..255:
+    t[b] = if b >= ord('A') and b <= ord('Z'): uint8(b + 32) else: uint8(b)
+
+  t
 
 type
   # Extra matched line belonging to a multiline regex match
@@ -36,9 +52,26 @@ type
   # Object for per-file results
   Result = object
     path: string
+    match_count: int
     lines: seq[Line]
 
-  # Compiled query metadata shared between search and highlighting
+  # Immutable copy of search configuration shared read-only with worker threads
+  SearchParams = object
+    query: string
+    absolute: bool
+    exclude: seq[string]
+    case_insensitive: bool
+    max_results: int
+    context_before: int
+    context_after: int
+    ignore_exact: seq[string]
+    ignore_contains: seq[string]
+    ignore_starts: seq[string]
+    ignore_ends: seq[string]
+    ignore_defaults: bool
+    only_files: bool
+
+  # Compiled query metadata (created per worker thread for PCRE JIT thread-safety)
   QuerySpec = object
     raw: string
     lower_query: string
@@ -46,6 +79,8 @@ type
     case_insensitive: bool
     use_regex: bool
     multiline_regex: bool
+    ci_skip: array[256, int]
+    ci_last_lower: uint8
     search_reg: Regex
     highlight_reg: Regex
 
@@ -54,6 +89,26 @@ type
     results: seq[Result]
     hit_limit: bool
 
+  # Display + full path pair for directory/file queue items
+  PathPair = object
+    display: string
+    full: string
+
+  # Shared work-stealing queue for parallel directory walking and file searching
+  WorkPool = object
+    lock: Lock
+    cond: Cond
+    dir_queue: seq[PathPair]
+    file_batches: seq[seq[PathPair]]
+    active_workers: int
+    total_matches: Atomic[int]
+    stop_flag: Atomic[bool]
+    params: SearchParams
+
+  WorkerArg = object
+    pool: ptr WorkPool
+    results: ptr seq[Result]
+
 # Singular/plural helpers
 proc result_string(n: int): string =
   return if n == 1: "result" else: "results"
@@ -61,12 +116,56 @@ proc result_string(n: int): string =
 proc match_string(n: int): string =
   return if n == 1: "match" else: "matches"
 
-# Fast inline ASCII lowercasing without allocating strings
-proc to_lower_ascii_char(c: char): char {.inline.} =
-  if c >= 'A' and c <= 'Z':
-    return chr(ord(c) + 32)
+# SIMD byte scan via C memchr
+proc has_nul_byte(data: pointer, length: int): bool {.inline.} =
+  return length > 0 and c_memchr(data, 0, csize_t(length)) != nil
 
-  return c
+proc find_byte(text: string, ch: char, start: int): int {.inline.} =
+  if start >= text.len:
+    return -1
+
+  let base = cast[uint](unsafeAddr text[0])
+  let found = c_memchr(unsafeAddr text[start], cint(ord(ch)), csize_t(text.len - start))
+
+  if found == nil:
+    return -1
+
+  return int(cast[uint](found) - base)
+
+# Count '\n' bytes in text[from_pos..<to_pos] using SIMD memchr
+proc count_newlines(text: string, from_pos: int, to_pos: int): int {.inline.} =
+  var p = from_pos
+  let base = cast[uint](unsafeAddr text[0])
+
+  while p < to_pos:
+    let found = c_memchr(unsafeAddr text[p], cint(ord('\n')), csize_t(to_pos - p))
+
+    if found == nil:
+      break
+
+    inc(result)
+    p = int(cast[uint](found) - base) + 1
+
+# Find start byte index of the line containing pos
+proc find_line_start(text: string, pos: int): int {.inline.} =
+  var i = min(pos, text.len) - 1
+
+  while i >= 0 and text[i] != '\n':
+    dec(i)
+
+  return i + 1
+
+# Find end byte index ('\n' or text.len) of the line containing pos
+proc find_line_end(text: string, pos: int): int {.inline.} =
+  let nl = find_byte(text, '\n', pos)
+  return if nl < 0: text.len else: nl
+
+# Exclude a single trailing '\r' from a line slice for CRLF files
+proc strip_cr_end(text: string, line_start: int, line_end: int): int {.inline.} =
+  if line_end > line_start and text[line_end - 1] == '\r':
+    return line_end - 1
+
+  return line_end
 
 # Check whether a string contains only ASCII bytes
 proc is_ascii_string(s: string): bool =
@@ -76,9 +175,9 @@ proc is_ascii_string(s: string): bool =
 
   return true
 
-# Zero-allocation ASCII case-insensitive substring search
-proc find_ignore_case_ascii(haystack: string, needle_lower: string, start = 0): int =
-  let nlen = needle_lower.len
+# Fast Boyer-Moore-Horspool ASCII case-insensitive substring search (zero allocations)
+proc find_ignore_case_ascii(haystack: string, spec: QuerySpec, start = 0): int =
+  let nlen = spec.lower_query.len
   let hlen = haystack.len
 
   if nlen == 0:
@@ -87,27 +186,49 @@ proc find_ignore_case_ascii(haystack: string, needle_lower: string, start = 0): 
   if start < 0 or nlen > hlen - start:
     return -1
 
-  let first = needle_lower[0]
-  let limit = hlen - nlen
+  if nlen == 1:
+    let lo = spec.lower_query[0]
 
-  for i in start..limit:
-    if to_lower_ascii_char(haystack[i]) == first:
+    if lo >= 'a' and lo <= 'z':
+      let hi = chr(ord(lo) - 32)
+
+      for i in start..<hlen:
+        let c = haystack[i]
+
+        if c == lo or c == hi:
+          return i
+
+      return -1
+
+    return find_byte(haystack, lo, start)
+
+  let last = nlen - 1
+  let last_lo = spec.ci_last_lower
+  let limit = hlen - nlen
+  var i = start
+
+  while i <= limit:
+    let tail_byte = ord(haystack[i + last])
+
+    if lower_lut[tail_byte] == last_lo:
       var matched = true
 
-      for j in 1..<nlen:
-        if to_lower_ascii_char(haystack[i + j]) != needle_lower[j]:
+      for j in 0..<last:
+        if lower_lut[ord(haystack[i + j])] != ord(spec.lower_query[j]).uint8:
           matched = false
           break
 
       if matched:
         return i
 
+    i += spec.ci_skip[tail_byte]
+
   return -1
 
-# Case-insensitive search with fast ASCII path and Unicode fallback
+# Case-insensitive search with fast BMH ASCII path and Unicode fallback
 proc find_ignore_case(haystack: string, spec: QuerySpec, start = 0): int =
   if spec.is_ascii:
-    return find_ignore_case_ascii(haystack, spec.lower_query, start)
+    return find_ignore_case_ascii(haystack, spec, start)
 
   let slice = if start > 0: haystack[start..^1] else: haystack
   let idx = unicode.toLower(slice).find(spec.lower_query)
@@ -115,7 +236,7 @@ proc find_ignore_case(haystack: string, spec: QuerySpec, start = 0): int =
   if idx < 0:
     return -1
 
-  return start + idx
+  return min(start + idx, haystack.len - 1)
 
 # Detect whether a regex pattern can intentionally match across line breaks
 proc is_multiline_pattern(pattern: string): bool =
@@ -168,71 +289,91 @@ proc compile_query(query: string, case_insensitive: bool): QuerySpec =
   result.is_ascii = is_ascii_string(query)
   result.lower_query = if result.is_ascii: query.toLowerAscii() else: unicode.toLower(query)
 
+  # Precompute Boyer-Moore-Horspool skip table for ASCII case-insensitive searches
+  if result.is_ascii and result.lower_query.len > 0:
+    let nlen = result.lower_query.len
+
+    for b in 0..255:
+      result.ci_skip[b] = nlen
+
+    for j in 0..<(nlen - 1):
+      let ch = result.lower_query[j]
+      let shift = nlen - 1 - j
+      result.ci_skip[ord(ch)] = shift
+
+      if ch >= 'a' and ch <= 'z':
+        result.ci_skip[ord(ch) - 32] = shift
+
+    result.ci_last_lower = ord(result.lower_query[nlen - 1]).uint8
+
   if query.len > 2 and query.starts_with("/") and query.ends_with("/"):
     result.use_regex = true
     let pattern = query[1..^2]
     result.multiline_regex = is_multiline_pattern(pattern)
     let ci_prefix = if case_insensitive: "(?i)" else: ""
+    let nl_prefix = if result.multiline_regex: "(?m)" else: "(*ANYCRLF)(?m)"
 
     try:
-      result.search_reg = re(&"(?m){ci_prefix}{pattern}")
+      result.search_reg = re(&"{nl_prefix}{ci_prefix}{pattern}")
       result.highlight_reg = re(&"{ci_prefix}{pattern}")
     except RegexError as err:
       stderr.writeLine(&"Error: invalid regex pattern '/{pattern}/': {err.msg}")
       quit(1)
 
 # Check user-defined ignore rules against a single path component
-proc check_ignore(c: string): bool =
-  for e in conf.ignore_exact:
+proc check_ignore(c: string, params: SearchParams): bool =
+  for e in params.ignore_exact:
     if c == e:
       return true
 
-  for e in conf.ignore_contains:
+  for e in params.ignore_contains:
     if c.contains(e):
       return true
 
-  for e in conf.ignore_starts:
+  for e in params.ignore_starts:
     if c.starts_with(e):
       return true
 
-  for e in conf.ignore_ends:
+  for e in params.ignore_ends:
     if c.ends_with(e):
       return true
 
   return false
 
-# Check default ignore rules against a single path component
-proc check_ignore_defaults(c: string): bool =
-  if not conf.ignore_defaults:
+# Check default ignore rules against a single path component (ordered by cheapest checks first)
+proc check_ignore_defaults(c: string, params: SearchParams): bool =
+  if not params.ignore_defaults or c.len == 0:
+    return false
+
+  # Fast single-byte check for hidden files/directories
+  if c[0] == '.':
+    return true
+
+  case c
+  of "node_modules", "package-lock.json", "env", "venv", "build", "LICENSE", "LICENSE.md":
+    return true
+  else:
+    discard
+
+  # All remaining default rules contain a dot; skip them immediately if no dot is present
+  if '.' notin c:
     return false
 
   return (
-    # Exact
-    c == "node_modules" or
-    c == "package-lock.json" or
-    c == "env" or
-    c == "venv" or
-    c == "build" or
-    c == "LICENSE" or
-    c == "LICENSE.md" or
-    # Contains
     c.contains("bundle.") or
     c.contains(".min.") or
-    # Starts
-    c.starts_with(".") or
-    # Ends
     c.ends_with(".zip") or
     c.ends_with(".tar.gz") or
     c.ends_with(".js.map")
   )
 
 # Check if a path component should be traversed/searched
-proc valid_component(c: string): bool =
-  return not (check_ignore(c) or check_ignore_defaults(c))
+proc valid_component(c: string, params: SearchParams): bool =
+  return not (check_ignore_defaults(c, params) or check_ignore(c, params))
 
 # Check if a relative path matches any --exclude rule
-proc is_excluded_path(rel_path: string): bool =
-  for e in conf.exclude:
+proc is_excluded_path(rel_path: string, params: SearchParams): bool =
+  for e in params.exclude:
     if rel_path.contains(e):
       return true
 
@@ -254,8 +395,7 @@ proc utf8_ceil(s: string, idx: int): int =
 
 # Clean and UTF-8-safely truncate a line, centering around match_pos if it would be cut off.
 # Returns the cleaned string and the byte shift to translate original line offsets into cleaned offsets.
-proc clean_line(text: string, match_pos = -1): (string, int) =
-  let preserve_indent = conf.context_before > 0 or conf.context_after > 0
+proc clean_line(text: string, preserve_indent: bool, match_pos = -1): (string, int) =
   var leading_removed = 0
   var trimmed: string
 
@@ -286,304 +426,536 @@ proc clean_line(text: string, match_pos = -1): (string, int) =
   let cut = utf8_floor(trimmed, max_line_length)
   return (trimmed[0..<cut].strip(leading = false), -leading_removed)
 
-# Open a regular file once, reject binary files via an 8KB NUL-byte probe, and return its text
-proc read_text_file(full_path: string): (bool, string) =
-  var info: FileInfo
+# Read a regular text file into a reusable buffer with a zero-alloc 8KB SIMD binary probe
+when defined(posix):
+  proc read_text_file(full_path: string, buf: var string): bool =
+    let fd = posix.open(full_path.cstring, O_RDONLY or O_NONBLOCK)
 
-  try:
-    info = get_file_info(full_path, followSymlink = true)
-  except OSError:
-    return (false, "")
+    if fd < 0:
+      return false
 
-  if info.kind != pcFile or info.size <= 0:
-    return (false, "")
+    defer:
+      discard posix.close(fd)
 
-  var f: File
+    var st: Stat
 
-  try:
-    f = open(full_path, fmRead)
-  except IOError, OSError:
-    return (false, "")
+    if fstat(fd, st) != 0:
+      return false
 
-  defer:
-    f.close()
+    if not S_ISREG(st.st_mode) or st.st_size <= 0:
+      return false
 
-  var probe: array[binary_probe_size, char]
-  let want = min(info.size, binary_probe_size.BiggestInt).int
-  var probe_len = 0
+    let size = int(st.st_size)
+    var probe: array[binary_probe_size, char]
+    let first_want = min(size, binary_probe_size)
+    var probe_len = 0
 
-  try:
-    probe_len = f.readBuffer(addr probe[0], want)
-  except IOError, OSError:
-    return (false, "")
+    while probe_len < first_want:
+      let n = posix.read(fd, addr probe[probe_len], first_want - probe_len)
 
-  if probe_len <= 0:
-    return (false, "")
+      if n <= 0:
+        if n < 0 and errno == EINTR:
+          continue
 
-  # Treat files containing NUL bytes in the initial probe as binary
-  for i in 0..<probe_len:
-    if probe[i] == '\0':
-      return (false, "")
-
-  var text = newString(probe_len)
-  copyMem(addr text[0], addr probe[0], probe_len)
-
-  if probe_len == binary_probe_size or probe_len.BiggestInt < info.size:
-    try:
-      text.add(f.readAll())
-    except IOError, OSError:
-      return (false, "")
-
-  return (true, text)
-
-# Build line start byte offsets and individual lines from LF-normalized text
-proc split_lines_with_offsets(text: string): (seq[string], seq[int]) =
-  var lines: seq[string]
-  var starts: seq[int]
-  var pos = 0
-
-  while pos <= text.len:
-    if pos == text.len:
-      # Do not emit a phantom trailing empty line after a final newline
-      if text.len > 0 and text[^1] == '\n':
         break
 
-      starts.add(pos)
-      lines.add("")
-      break
+      probe_len += n
 
-    let nl = text.find('\n', pos)
+    if probe_len <= 0:
+      return false
 
-    if nl < 0:
-      starts.add(pos)
-      lines.add(text[pos..^1])
-      break
+    # Reject binary files before allocating/resizing the full file buffer
+    if has_nul_byte(addr probe[0], probe_len):
+      return false
 
-    starts.add(pos)
-    lines.add(text[pos..<nl])
-    pos = nl + 1
+    buf.setLenUninit(size)
+    copyMem(addr buf[0], addr probe[0], probe_len)
+    var total_read = probe_len
 
-  return (lines, starts)
+    while total_read < size:
+      let n = posix.read(fd, addr buf[total_read], size - total_read)
 
-# Binary search the 0-based line index containing a byte offset
-proc find_line_for_offset(starts: seq[int], offset: int): int =
-  var lo = 0
-  var hi = starts.high
+      if n <= 0:
+        if n < 0 and errno == EINTR:
+          continue
 
-  while lo < hi:
-    let mid = (lo + hi + 1) div 2
+        break
 
-    if starts[mid] <= offset:
-      lo = mid
-    else:
-      hi = mid - 1
+      total_read += n
 
-  return lo
+    if total_read != size:
+      buf.setLen(total_read)
 
-# Collect cleaned context lines above and below a line range
-proc collect_context(all_lines: seq[string], start_line: int, end_line: int): (seq[string], seq[string]) =
-  var above: seq[string]
-  var below: seq[string]
+    return total_read > 0
+else:
+  proc read_text_file(full_path: string, buf: var string): bool =
+    var info: FileInfo
 
-  if conf.context_before > 0:
-    let first = max(0, start_line - conf.context_before)
-
-    for j in first..<start_line:
-      above.add(clean_line(all_lines[j])[0])
-
-  if conf.context_after > 0:
-    let last = min(all_lines.high, end_line + conf.context_after)
-
-    for j in (end_line + 1)..last:
-      below.add(clean_line(all_lines[j])[0])
-
-  return (above, below)
-
-# Check if a whole file can possibly match before splitting it into lines
-proc file_might_match(text: string, spec: QuerySpec): bool =
-  if spec.use_regex:
     try:
-      return nre.find(text, spec.search_reg).isSome
-    except RegexError:
-      return false
-  elif spec.case_insensitive:
-    return find_ignore_case(text, spec) >= 0
-  else:
-    return spec.raw in text
-
-# Find files recursively and collect matching results
-proc get_results(spec: QuerySpec): SearchOutput =
-  var
-    all_results: seq[Result]
-    counter = 0
-    hit_limit = false
-
-  proc limit_reached(): bool =
-    return conf.max_results > 0 and counter >= conf.max_results
-
-  # Search a single file and return true if max_results has been reached
-  proc check_file(display_path: string, full_path: string): bool =
-    let (ok, raw_text) = read_text_file(full_path)
-
-    if not ok:
+      info = get_file_info(full_path, followSymlink = true)
+    except OSError:
       return false
 
-    # Normalize CRLF only when carriage returns are present
-    let text = if '\r' in raw_text: raw_text.replace("\r\n", "\n") else: raw_text
-
-    # Fast whole-file pre-filter skips non-matching files without splitting lines
-    if not file_might_match(text, spec):
+    if info.kind != pcFile or info.size <= 0:
       return false
 
-    var lines: seq[Line]
-    let out_path = if conf.absolute: full_path else: display_path
+    var f: File
 
-    proc flush_results() =
-      if lines.len > 0:
-        all_results.add(Result(path: out_path, lines: lines))
+    try:
+      f = open(full_path, fmRead)
+    except IOError, OSError:
+      return false
 
-    if spec.use_regex and spec.multiline_regex:
-      let (all_lines, line_starts) = split_lines_with_offsets(text)
+    defer:
+      f.close()
 
-      if all_lines.len == 0:
+    var probe: array[binary_probe_size, char]
+    let want = min(info.size, binary_probe_size.BiggestInt).int
+    var probe_len = 0
+
+    try:
+      probe_len = f.readBuffer(addr probe[0], want)
+    except IOError, OSError:
+      return false
+
+    if probe_len <= 0 or has_nul_byte(addr probe[0], probe_len):
+      return false
+
+    buf.setLenUninit(probe_len)
+    copyMem(addr buf[0], addr probe[0], probe_len)
+
+    if probe_len == binary_probe_size or probe_len.BiggestInt < info.size:
+      try:
+        buf.add(f.readAll())
+      except IOError, OSError:
         return false
 
-      try:
-        for m in nre.findIter(text, spec.search_reg):
-          let bounds = m.matchBounds
-          let start_byte = bounds.a
+    return buf.len > 0
+
+# Extract context lines directly above line_start without splitting the whole file
+proc extract_context_above(text: string, line_start: int, count: int, preserve_indent: bool): seq[string] =
+  if count <= 0 or line_start <= 0:
+    return @[]
+
+  var cur_end = line_start
+
+  for _ in 0..<count:
+    if cur_end <= 0:
+      break
+
+    let prev_nl = cur_end - 1
+    let prev_start = find_line_start(text, prev_nl)
+    let clean_end = strip_cr_end(text, prev_start, prev_nl)
+    result.add(clean_line(text[prev_start..<clean_end], preserve_indent)[0])
+    cur_end = prev_start
+
+  result.reverse()
+
+# Extract context lines directly below line_end without splitting the whole file
+proc extract_context_below(text: string, line_end: int, count: int, preserve_indent: bool): seq[string] =
+  if count <= 0 or line_end >= text.len:
+    return @[]
+
+  var cur_start = line_end + 1
+
+  for _ in 0..<count:
+    if cur_start >= text.len:
+      break
+
+    let next_nl = find_line_end(text, cur_start)
+    let clean_end = strip_cr_end(text, cur_start, next_nl)
+    result.add(clean_line(text[cur_start..<clean_end], preserve_indent)[0])
+
+    if next_nl >= text.len:
+      break
+
+    cur_start = next_nl + 1
+
+# Find the next single-line match starting at pos
+proc find_next_match(text: string, spec: QuerySpec, pos: int): int {.inline.} =
+  if spec.use_regex:
+    try:
+      let m = nre.find(text, spec.search_reg, start = pos)
+
+      if m.isSome:
+        return m.get().matchBounds.a
+
+      return -1
+    except RegexError:
+      return -1
+  elif spec.case_insensitive:
+    return find_ignore_case(text, spec, pos)
+  else:
+    return text.find(spec.raw, pos)
+
+# Search a single file in one pass without splitting non-matching lines.
+# Returns (matched, res, hit_limit).
+proc search_file(display_path: string, full_path: string, spec: QuerySpec, params: SearchParams,
+    buf: var string, max_local: int): (bool, Result, bool) =
+  if not read_text_file(full_path, buf):
+    return (false, Result(), false)
+
+  let preserve_indent = params.context_before > 0 or params.context_after > 0
+  let out_path = if params.absolute: full_path else: display_path
+  var lines: seq[Line]
+  var match_count = 0
+  var hit_limit = false
+
+  if spec.use_regex and spec.multiline_regex:
+    # Normalize CRLF only for multiline regexes when a CR byte is actually present
+    let has_cr = c_memchr(unsafeAddr buf[0], cint(ord('\r')), csize_t(buf.len)) != nil
+    let text = if has_cr: buf.replace("\r\n", "\n") else: buf
+
+    var cur_line_num = 1
+    var counted_until = 0
+
+    try:
+      for m in nre.findIter(text, spec.search_reg):
+        let bounds = m.matchBounds
+        let start_byte = bounds.a
+
+        if start_byte >= text.len and text.len > 0 and text[^1] == '\n':
+          break
+
+        inc(match_count)
+
+        if not params.only_files:
           let end_byte = if bounds.b >= bounds.a: bounds.b else: bounds.a
-          let start_line = min(find_line_for_offset(line_starts, start_byte), all_lines.high)
-          let end_line = min(find_line_for_offset(line_starts, end_byte), all_lines.high)
-          let first_start = line_starts[start_line]
-          let first_end = first_start + all_lines[start_line].len
+          let first_start = find_line_start(text, start_byte)
+          let first_end = find_line_end(text, first_start)
+          cur_line_num += count_newlines(text, counted_until, first_start)
+          counted_until = first_start
+
           let raw_span_start = max(start_byte, first_start) - first_start
           let raw_span_end = if bounds.b >= bounds.a: min(end_byte + 1, first_end) - first_start else: raw_span_start
-          let (cleaned_first, shift_first) = clean_line(all_lines[start_line], raw_span_start)
+          let (cleaned_first, shift_first) = clean_line(text[first_start..<first_end], preserve_indent, raw_span_start)
           let adj_start = max(0, min(cleaned_first.len, raw_span_start + shift_first))
           let adj_end = max(adj_start, min(cleaned_first.len, raw_span_end + shift_first))
-          let (above, below) = collect_context(all_lines, start_line, end_line)
-
-          var the_line = Line(
-            text: cleaned_first,
-            number: start_line + 1,
-            has_span: adj_end > adj_start,
-            span_start: adj_start,
-            span_end: adj_end,
-            extra_lines: @[],
-            context_above: above,
-            context_below: below,
-          )
+          var last_end = first_end
+          var extra: seq[MatchedLine]
+          var extra_num = cur_line_num
 
           # Attach any additional lines covered by this multiline match
-          for k in (start_line + 1)..end_line:
-            let k_start = line_starts[k]
-            let k_end = k_start + all_lines[k].len
-            let k_raw_start = max(start_byte, k_start) - k_start
-            let k_raw_end = if bounds.b >= bounds.a: min(end_byte + 1, k_end) - k_start else: k_raw_start
-            let (k_cleaned, k_shift) = clean_line(all_lines[k], k_raw_start)
+          var ls = first_end + 1
+
+          while ls <= end_byte and ls < text.len:
+            inc(extra_num)
+            let le = find_line_end(text, ls)
+            let k_raw_start = max(start_byte, ls) - ls
+            let k_raw_end = if bounds.b >= bounds.a: min(end_byte + 1, le) - ls else: k_raw_start
+            let (k_cleaned, k_shift) = clean_line(text[ls..<le], preserve_indent, k_raw_start)
             let k_adj_start = max(0, min(k_cleaned.len, k_raw_start + k_shift))
             let k_adj_end = max(k_adj_start, min(k_cleaned.len, k_raw_end + k_shift))
 
-            the_line.extra_lines.add(MatchedLine(
+            extra.add(MatchedLine(
               text: k_cleaned,
-              number: k + 1,
+              number: extra_num,
               has_span: k_adj_end > k_adj_start,
               span_start: k_adj_start,
               span_end: k_adj_end,
             ))
 
-          counter += 1
-          lines.add(the_line)
+            last_end = le
 
-          if limit_reached():
-            hit_limit = true
-            flush_results()
-            return true
-      except RegexError:
-        return false
-    else:
-      let (all_lines, _) = split_lines_with_offsets(text)
+            if le >= text.len or le >= end_byte:
+              break
 
-      for i, line in all_lines.pairs():
-        var match_pos = -1
-
-        if spec.use_regex:
-          try:
-            let m = nre.find(line, spec.highlight_reg)
-
-            if m.isSome:
-              match_pos = m.get().matchBounds.a
-          except RegexError:
-            continue
-        elif spec.case_insensitive:
-          match_pos = find_ignore_case(line, spec)
-        else:
-          match_pos = line.find(spec.raw)
-
-        if match_pos >= 0:
-          counter += 1
-          let (cleaned_text, _) = clean_line(line, match_pos)
-          let (above, below) = collect_context(all_lines, i, i)
+            ls = le + 1
 
           lines.add(Line(
-            text: cleaned_text,
-            number: i + 1,
-            has_span: false,
-            extra_lines: @[],
-            context_above: above,
-            context_below: below,
+            text: cleaned_first,
+            number: cur_line_num,
+            has_span: adj_end > adj_start,
+            span_start: adj_start,
+            span_end: adj_end,
+            extra_lines: extra,
+            context_above: extract_context_above(text, first_start, params.context_before, preserve_indent),
+            context_below: extract_context_below(text, last_end, params.context_after, preserve_indent),
           ))
 
-          if limit_reached():
-            hit_limit = true
-            flush_results()
-            return true
+        if max_local > 0 and match_count >= max_local:
+          hit_limit = true
+          break
+    except RegexError:
+      return (false, Result(), false)
+  else:
+    var pos = 0
+    var line_num = 1
+    var counted_until = 0
 
-    flush_results()
-    return limit_reached()
+    while pos < buf.len:
+      let match_pos = find_next_match(buf, spec, pos)
 
-  # Recursively walk directories while pruning ignored/excluded subtrees before entering them
-  proc walk_dir_pruned(full_dir: string, rel_dir: string): bool =
-    var entries: seq[tuple[kind: PathComponent, name: string]]
+      if match_pos < 0:
+        break
 
-    try:
-      for kind, name in walkDir(full_dir, relative = true):
-        entries.add((kind, name))
-    except OSError:
-      return false
+      if match_pos >= buf.len and buf.len > 0 and buf[^1] == '\n':
+        break
 
-    entries.sort(proc(a, b: tuple[kind: PathComponent, name: string]): int = cmp(a.name, b.name))
+      let line_end = find_line_end(buf, match_pos)
+      inc(match_count)
 
-    for entry in entries:
-      if not valid_component(entry.name):
-        continue
+      if not params.only_files:
+        let line_start = find_line_start(buf, match_pos)
+        let clean_end = strip_cr_end(buf, line_start, line_end)
+        line_num += count_newlines(buf, counted_until, line_start)
+        counted_until = line_start
+        let rel_match = min(match_pos - line_start, clean_end - line_start)
+        let (cleaned_text, _) = clean_line(buf[line_start..<clean_end], preserve_indent, rel_match)
 
-      let rel_path = if rel_dir.len == 0: entry.name else: joinPath(rel_dir, entry.name)
+        lines.add(Line(
+          text: cleaned_text,
+          number: line_num,
+          has_span: false,
+          extra_lines: @[],
+          context_above: extract_context_above(buf, line_start, params.context_before, preserve_indent),
+          context_below: extract_context_below(buf, line_end, params.context_after, preserve_indent),
+        ))
 
-      if is_excluded_path(rel_path):
-        continue
+      if max_local > 0 and match_count >= max_local:
+        hit_limit = true
+        break
 
-      let child_full = joinPath(full_dir, entry.name)
+      if line_end >= buf.len:
+        break
 
-      if entry.kind == pcDir:
-        if walk_dir_pruned(child_full, rel_path):
-          return true
-      elif entry.kind in {pcFile, pcLinkToFile}:
-        if check_file(rel_path, child_full):
-          return true
+      pos = line_end + 1
 
-    return false
+  if match_count == 0:
+    return (false, Result(), false)
 
+  return (true, Result(path: out_path, match_count: match_count, lines: lines), hit_limit)
+
+# Process a batch of files on a worker thread, stopping early when max_results is reached
+proc process_file_batch(files: seq[PathPair], pool: ptr WorkPool, spec: QuerySpec,
+    buf: var string, local_results: var seq[Result]) =
+  let max_res = pool.params.max_results
+
+  for item in files:
+    if pool.stop_flag.load(moRelaxed):
+      return
+
+    var remaining = 0
+
+    if max_res > 0:
+      let cur = pool.total_matches.load(moRelaxed)
+
+      if cur >= max_res:
+        pool.stop_flag.store(true, moRelaxed)
+        acquire(pool.lock)
+        broadcast(pool.cond)
+        release(pool.lock)
+        return
+
+      remaining = max_res - cur
+
+    let (matched, res, _) = search_file(item.display, item.full, spec, pool.params, buf, remaining)
+
+    if matched:
+      let added = res.match_count
+      local_results.add(res)
+
+      if max_res > 0:
+        let new_total = pool.total_matches.fetchAdd(added, moRelaxed) + added
+
+        if new_total >= max_res:
+          pool.stop_flag.store(true, moRelaxed)
+          acquire(pool.lock)
+          broadcast(pool.cond)
+          release(pool.lock)
+          return
+
+# Worker thread entry point for parallel directory walking and file searching
+proc search_worker(arg: WorkerArg) {.thread.} =
+  let pool = arg.pool
+  let spec = compile_query(pool.params.query, pool.params.case_insensitive)
+  var buf = newStringOfCap(65536)
+  var local_results: seq[Result]
+
+  while true:
+    acquire(pool.lock)
+
+    while pool.file_batches.len == 0 and pool.dir_queue.len == 0 and
+        pool.active_workers > 0 and not pool.stop_flag.load(moRelaxed):
+      wait(pool.cond, pool.lock)
+
+    if pool.stop_flag.load(moRelaxed):
+      release(pool.lock)
+      break
+
+    var got_batch = false
+    var batch: seq[PathPair]
+    var dir_item: PathPair
+
+    if pool.file_batches.len > 0:
+      batch = move(pool.file_batches[^1])
+      pool.file_batches.setLen(pool.file_batches.len - 1)
+      got_batch = true
+      inc(pool.active_workers)
+    elif pool.dir_queue.len > 0:
+      dir_item = move(pool.dir_queue[^1])
+      pool.dir_queue.setLen(pool.dir_queue.len - 1)
+      inc(pool.active_workers)
+    else:
+      release(pool.lock)
+      break
+
+    release(pool.lock)
+
+    if got_batch:
+      process_file_batch(batch, pool, spec, buf, local_results)
+    else:
+      var subdirs: seq[PathPair]
+      var files: seq[PathPair]
+
+      try:
+        for kind, name in walkDir(dir_item.full, relative = true):
+          if not valid_component(name, pool.params):
+            continue
+
+          let rel_path = if dir_item.display.len == 0: name else: joinPath(dir_item.display, name)
+
+          if is_excluded_path(rel_path, pool.params):
+            continue
+
+          let child_full = joinPath(dir_item.full, name)
+
+          if kind == pcDir:
+            subdirs.add(PathPair(display: rel_path, full: child_full))
+          elif kind in {pcFile, pcLinkToFile}:
+            files.add(PathPair(display: rel_path, full: child_full))
+      except OSError:
+        discard
+
+      # Push discovered subdirectories and overflow file batches so idle workers pick them up immediately
+      let has_overflow = files.len > file_batch_size
+
+      if subdirs.len > 0 or has_overflow:
+        acquire(pool.lock)
+
+        for sd in subdirs.mitems:
+          pool.dir_queue.add(move(sd))
+
+        if has_overflow:
+          var idx = file_batch_size
+
+          while idx < files.len:
+            let chunk_end = min(idx + file_batch_size, files.len)
+            pool.file_batches.add(files[idx..<chunk_end])
+            idx = chunk_end
+
+          files.setLen(file_batch_size)
+
+        broadcast(pool.cond)
+        release(pool.lock)
+
+      if files.len > 0:
+        process_file_batch(files, pool, spec, buf, local_results)
+
+    acquire(pool.lock)
+    dec(pool.active_workers)
+
+    if pool.active_workers == 0 and pool.dir_queue.len == 0 and pool.file_batches.len == 0:
+      broadcast(pool.cond)
+
+    release(pool.lock)
+
+  arg.results[] = move(local_results)
+
+# Build immutable SearchParams snapshot from global config
+proc make_search_params(): SearchParams =
+  return SearchParams(
+    query: conf.query,
+    absolute: conf.absolute,
+    exclude: conf.exclude,
+    case_insensitive: conf.case_insensitive,
+    max_results: conf.max_results,
+    context_before: conf.context_before,
+    context_after: conf.context_after,
+    ignore_exact: conf.ignore_exact,
+    ignore_contains: conf.ignore_contains,
+    ignore_starts: conf.ignore_starts,
+    ignore_ends: conf.ignore_ends,
+    ignore_defaults: conf.ignore_defaults,
+    only_files: conf.only_files,
+  )
+
+# Find files recursively and collect matching results
+proc get_results(spec: QuerySpec): SearchOutput =
+  let params = make_search_params()
   let base_abs = absolutePath(conf.path)
 
   if file_exists(conf.path):
-    discard check_file(conf.path, base_abs)
-  elif dir_exists(conf.path):
-    discard walk_dir_pruned(base_abs, "")
-  else:
+    var buf = newStringOfCap(65536)
+    let (matched, res, hit_limit) = search_file(conf.path, base_abs, spec, params, buf, params.max_results)
+
+    if matched:
+      return SearchOutput(results: @[res], hit_limit: hit_limit)
+
+    return SearchOutput(results: @[], hit_limit: false)
+
+  if not dir_exists(conf.path):
     stderr.writeLine(&"Error: path not found: {conf.path}")
     quit(1)
+
+  var pool: WorkPool
+  initLock(pool.lock)
+  initCond(pool.cond)
+  pool.params = params
+  pool.dir_queue = @[PathPair(display: "", full: base_abs)]
+  pool.total_matches.store(0, moRelaxed)
+  pool.stop_flag.store(false, moRelaxed)
+
+  defer:
+    deinitCond(pool.cond)
+    deinitLock(pool.lock)
+
+  let num_workers = max(1, min(countProcessors(), 8))
+  var threads = newSeq[Thread[WorkerArg]](num_workers)
+  var per_worker = newSeq[seq[Result]](num_workers)
+
+  for w in 0..<num_workers:
+    createThread(threads[w], search_worker, WorkerArg(pool: addr pool, results: addr per_worker[w]))
+
+  joinThreads(threads)
+
+  var all_results: seq[Result]
+
+  for w in 0..<num_workers:
+    for r in per_worker[w].mitems:
+      all_results.add(move(r))
+
+  # Sort matched files deterministically by path
+  all_results.sort(proc(a, b: Result): int = cmp(a.path, b.path))
+
+  # Enforce exact max_results cap if concurrent workers overshot slightly
+  var hit_limit = pool.stop_flag.load(moRelaxed)
+
+  if params.max_results > 0:
+    var kept: seq[Result]
+    var total = 0
+
+    for r in all_results.mitems:
+      if total >= params.max_results:
+        hit_limit = true
+        break
+
+      let remaining = params.max_results - total
+
+      if r.match_count > remaining:
+        hit_limit = true
+        r.match_count = remaining
+
+        if not params.only_files and r.lines.len > remaining:
+          r.lines.setLen(remaining)
+
+      total += r.match_count
+      kept.add(move(r))
+
+    if total >= params.max_results:
+      hit_limit = true
+
+    all_results = move(kept)
 
   return SearchOutput(results: all_results, hit_limit: hit_limit)
 
@@ -647,7 +1019,7 @@ proc highlight_literal(text: string, spec: QuerySpec): string =
 
   while pos < text.len:
     let idx = if spec.case_insensitive:
-      find_ignore_case_ascii(text, spec.lower_query, pos)
+      find_ignore_case_ascii(text, spec, pos)
     else:
       text.find(spec.raw, pos)
 
@@ -706,10 +1078,10 @@ proc format_results(output: SearchOutput, spec: QuerySpec, duration: float): seq
 
     space()
     lines.add(header)
-    counter += r.lines.len
+    counter += r.match_count
 
     if conf.only_files:
-      lines.add(&"{r.lines.len} {match_string(r.lines.len)}")
+      lines.add(&"{r.match_count} {match_string(r.match_count)}")
       continue
 
     # Print lines
@@ -777,7 +1149,7 @@ proc format_results(output: SearchOutput, spec: QuerySpec, duration: float): seq
 
   return lines
 
-# Print formatted lines, collapsing consecutive blank lines
+# Print formatted lines in a single buffered write, collapsing consecutive blank lines
 proc print_results(lines: seq[string], outer_padding: bool) =
   var startx = 0
   var endx = len(lines) - 1
@@ -791,24 +1163,28 @@ proc print_results(lines: seq[string], outer_padding: bool) =
   if startx > endx:
     return
 
+  var out_buf = newStringOfCap((endx - startx + 2) * 64)
   var spaced = false
 
   if outer_padding:
-    echo ""
+    out_buf.add('\n')
 
   for idx in startx..endx:
     let line = lines[idx]
 
     if line == "":
       if not spaced:
-        echo line
+        out_buf.add('\n')
         spaced = true
     else:
-      echo line
+      out_buf.add(line)
+      out_buf.add('\n')
       spaced = false
 
   if outer_padding:
-    echo ""
+    out_buf.add('\n')
+
+  stdout.write(out_buf)
 
 # Main function
 proc main() =
