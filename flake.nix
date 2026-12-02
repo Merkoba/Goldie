@@ -43,7 +43,7 @@
             ];
             nimFlags = [
               "-d:usePcre"
-              "--define:pcreDll:${pcre}/lib/libpcre.so"
+              "--define:pcreDll:${pcre}/lib/libpcre${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             ];
           };
         });

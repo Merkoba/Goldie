@@ -43,10 +43,10 @@ proc get_argtail*(): seq[string] = tail
 # Available kinds of arguments
 let kinds = ["flag", "value", "argument"]
 
-# Centralized termination echo
-proc bye(message: string) =
-  echo message
-  quit(0)
+# Centralized termination on error
+proc bye(message: string, code = 1) =
+  stderr.writeLine(message)
+  quit(code)
 
 # Register an argument to be considered
 proc add_arg*(name="", kind="", required=false, help="", value="", alt="",
@@ -228,12 +228,15 @@ proc print_help*() =
   echo ""
 
 # Try to find a close enough arg
-proc closest_arg(p:ArgItem): (string, string) =
+proc closest_arg(p: ArgItem): (string, string) =
   var
     highest: NapArg
     highest_n = 0.0
 
   for opt in opts:
+    if opt.kind == "argument":
+      continue
+
     let n = string_similarity(p.key, opt.name)
 
     if n > highest_n:
@@ -248,51 +251,76 @@ proc closest_arg(p:ArgItem): (string, string) =
 # Check if prefix is partially matched
 # And there are no conflicts
 # This is for flags and values
-proc prefix_match(p:ArgItem, opt:NapArg): (bool, string) =
+proc prefix_match(p: ArgItem, opt: NapArg): (bool, string) =
+  if opt.kind == "argument" or p.key.len == 0:
+    return (false, "")
+
   var
     lname = ""
     sname = ""
     lkind = ""
     skind = ""
 
-  if opt.ikind == "lflag" or
-  opt.ikind == "lvalue":
+  if opt.ikind == "lflag" or opt.ikind == "lvalue":
     lname = opt.name
     lkind = opt.ikind
     sname = opt.alt
     skind = opt.aikind
-  elif opt.alt != "":
-    lname = opt.alt
-    lkind = opt.aikind
+  elif opt.ikind == "sflag" or opt.ikind == "svalue":
     sname = opt.name
     skind = opt.ikind
 
+    if opt.alt != "":
+      lname = opt.alt
+      lkind = opt.aikind
+
   if p.kind == cmdShortOption:
-    if p.key == sname:
+    if sname != "" and p.key == sname:
       return (true, skind)
+
+    return (false, "")
   else:
+    if lname == "":
+      return (false, "")
+
     if p.key == lname:
       return (true, lkind)
 
     let valid = lname.startsWith(p.key)
-    if not valid: return (false, "")
+
+    if not valid:
+      return (false, "")
 
     for o in opts:
       if o.name == opt.name:
         continue
 
-      if o.used: continue
+      if o.used:
+        continue
 
-      if(((o.ikind == "lflag") or (o.ikind == "lvalue")) and (o.name.startsWith(p.key))) or
-      (((o.aikind == "lflag") or (o.aikind == "lvalue")) and (o.alt.startsWith(p.key))):
+      if (((o.ikind == "lflag") or (o.ikind == "lvalue")) and (o.name.startsWith(p.key))) or
+      (((o.aikind == "lflag") or (o.aikind == "lvalue")) and (o.alt != "" and o.alt.startsWith(p.key))):
         if opt.required and (not o.required):
           continue
-        else: return (false, "")
+        else:
+          return (false, "")
 
     return (true, lkind)
 
+# Look up the matching option for a flag/value token before updating it
+proc find_option(kind: CmdLineKind, key: string): NapArg =
+  let probe = ArgItem(kind: kind, key: key, val: "")
+
+  for opt in opts:
+    let pm = prefix_match(probe, opt)
+
+    if pm[0]:
+      return opt
+
+  return nil
+
 # Check and update a supplied argument
-proc update_arg(p:ArgItem) =
+proc update_arg(p: ArgItem, has_val = false) =
   if p.kind == cmdArgument:
     if num_arguments <= 0:
       tail.add(p.key)
@@ -303,44 +331,47 @@ proc update_arg(p:ArgItem) =
 
     if (((not opt.used) or (opt.kind == "flag")) or opt.multiple) and
     ((opt.kind == "argument") or pm[0]):
-
       # Do some checks
-
       let kind = pm[1]
 
       if p.kind == cmdShortOption:
-        if kind != "sflag" and
-          kind != "svalue":
-            continue
+        if kind != "sflag" and kind != "svalue":
+          continue
       elif p.kind == cmdLongOption:
-        if kind != "lflag" and
-          kind != "lvalue":
-            continue
+        if kind != "lflag" and kind != "lvalue":
+          continue
       elif p.kind == cmdArgument:
         if opt.kind != "argument":
           continue
 
       # Update
-
       if p.kind == cmdArgument:
         opt.value = p.key
         dec(num_arguments)
+      elif opt.kind == "flag":
+        if has_val:
+          opt.value = if p.val.len > 0: p.val else: " "
       else:
-        let v = p.val.strip()
-
-        if v.len != 0:
+        if has_val and p.val.len > 0:
           if opt.multiple:
             if (not opt.used) and (opt.values.len > 0):
               opt.values.setLen(0)
-            opt.values.add(v)
-          else: opt.value = v
+
+            opt.values.add(p.val)
+          else:
+            opt.value = p.val
+        else:
+          # Report missing value immediately for multiple options; clear default for single values
+          if opt.multiple:
+            bye(&"'{argstr_2(opt)[0]}' needs a value.")
+          else:
+            opt.value = ""
 
       opt.used = true
       inc(opt.count)
       return
 
   # If no match then exit
-
   var msg = ""
 
   let
@@ -356,11 +387,13 @@ proc update_arg(p:ArgItem) =
   else:
     if opt.used:
       msg = &"'{ax[0]}' was already used and is not set to multiple."
+    else:
+      msg = &"'{ax[0]}' is not a valid {ax[1]}."
 
   bye(msg)
 
 # Check for missing or
-# unecessary values or
+# unnecessary values or
 # missing arguments
 proc check_args() =
   var
@@ -369,84 +402,134 @@ proc check_args() =
 
   for opt in opts:
     if opt.kind == "argument":
-      if opt.used: inc(nargs)
+      if opt.used:
+        inc(nargs)
 
     # Check for required values
     if opt.kind == "value":
-        if (opt.required and (not opt.used)) or
-          ((not opt.multiple) and opt.used and (opt.value == "")) or
-          (opt.multiple and opt.used and (opt.values.len == 0)):
-            echo &"'{argstr_2(opt)[0]}' needs a value."
-            exit = true
-    # Check for unecessary values
+      if (opt.required and (not opt.used)) or
+        ((not opt.multiple) and opt.used and (opt.value == "")) or
+        (opt.multiple and opt.used and (opt.values.len == 0)):
+          stderr.writeLine(&"'{argstr_2(opt)[0]}' needs a value.")
+          exit = true
+    # Check for unnecessary values
     elif opt.kind == "flag":
       if opt.value != "":
-        echo &"'{argstr_2(opt)[0]}' does not accept a value."
+        stderr.writeLine(&"'{argstr_2(opt)[0]}' does not accept a value.")
         exit = true
 
   if num_required_arguments > nargs:
-    var n = num_required_arguments
+    var n = num_required_arguments - nargs
 
     for opt in opts:
       if opt.kind == "argument":
         if (not opt.used) and (n > 0):
-          echo &"'{opt.name}' argument is required."
+          stderr.writeLine(&"'{opt.name}' argument is required.")
           dec(n)
 
     exit = true
 
-  if exit: quit(0)
+  if exit:
+    quit(1)
 
 # Parse the arguments
 # and an optional list of params
-proc parse_args*(params:seq[TaintedString]=commandLineParams()) =
-  if params.contains("--version"):
-    print_header()
-    quit(0)
-  elif params.contains("--help"):
-    print_help()
-    quit(0)
-
-  var p = initOptParser(params)
-  var args: seq[string]
-  var flushed = false
-
+proc parse_args*(params: seq[string] = commandLineParams()) =
+  # Check --version / --help only before "--"
   for param in params:
-    if flushed or (not param.starts_with("-")):
-      args.add(param)
-    elif param == "--":
-      flushed = true
-
-  if args.len > 0:
-    tail.add(args.join(" "))
-
-  while true:
-    p.next()
-
-    if p.key == "":
+    if param == "--":
       break
 
-    if p.kind == cmdEnd:
-      break
+    if param == "--version":
+      print_header()
+      quit(0)
+    elif param == "--help":
+      print_help()
+      quit(0)
 
-    if (p.kind == cmdShortOption) or (p.kind == cmdLongOption):
-      if p.key.strip() == "":
-        continue
+  var
+    positional: seq[string]
+    after_double_dash = false
+    i = 0
 
-    if p.kind == cmdArgument:
+  while i < params.len:
+    let tok = params[i]
+
+    if after_double_dash:
+      positional.add(tok)
+      inc(i)
       continue
 
-    var item = ArgItem()
-    item.kind = p.kind
-    item.key = p.key
-    item.val = p.val
-    update_arg(item)
+    if tok == "--":
+      after_double_dash = true
+      inc(i)
+      continue
 
-  if args.len > 0:
-    var item = ArgItem()
-    item.kind = cmdArgument
-    item.key = args.join(" ")
-    update_arg(item)
+    if tok.startsWith("--") and tok.len > 2:
+      let body = tok[2..^1]
+      let sep = body.find({'=', ':'})
+      var
+        key = body
+        val = ""
+        has_val = false
+
+      if sep >= 0:
+        key = body[0..<sep]
+        val = body[sep + 1..^1]
+        has_val = true
+
+      let opt = find_option(cmdLongOption, key)
+
+      if opt != nil and opt.kind == "value" and not has_val:
+        if i + 1 < params.len:
+          inc(i)
+          val = params[i]
+          has_val = true
+
+      update_arg(ArgItem(kind: cmdLongOption, key: key, val: val), has_val)
+      inc(i)
+    elif tok.startsWith("-") and tok.len > 1:
+      var j = 1
+
+      while j < tok.len:
+        let key = $tok[j]
+
+        if j + 1 < tok.len and tok[j + 1] in {'=', ':'}:
+          let val = tok[j + 2..^1]
+          update_arg(ArgItem(kind: cmdShortOption, key: key, val: val), has_val = true)
+          break
+
+        let opt = find_option(cmdShortOption, key)
+
+        if opt != nil and opt.kind == "value":
+          var
+            val = ""
+            has_val = false
+
+          if j + 1 < tok.len:
+            val = tok[j + 1..^1]
+            has_val = true
+          elif i + 1 < params.len:
+            inc(i)
+            val = params[i]
+            has_val = true
+
+          update_arg(ArgItem(kind: cmdShortOption, key: key, val: val), has_val)
+          break
+
+        update_arg(ArgItem(kind: cmdShortOption, key: key, val: ""), has_val = false)
+        inc(j)
+
+      inc(i)
+    else:
+      positional.add(tok)
+      inc(i)
+
+  if positional.len > 0:
+    if num_arguments > 0:
+      update_arg(ArgItem(kind: cmdArgument, key: positional.join(" "), val: ""))
+    else:
+      tail.add(positional.join(" "))
 
   check_args()
 
