@@ -52,7 +52,6 @@ type
   # Object for per-file results
   Result = object
     path: string
-    full_path: string
     match_count: int
     lines: seq[Line]
 
@@ -597,7 +596,15 @@ proc search_file(display_path: string, full_path: string, spec: QuerySpec, param
     return (false, Result(), false)
 
   let preserve_indent = params.context_before > 0 or params.context_after > 0
-  let out_path = if params.absolute: full_path else: display_path
+
+  # Prefix bare root-level filenames with ./ so terminal link detectors resolve against CWD
+  let out_path = if params.absolute:
+    full_path
+  elif DirSep notin display_path and AltSep notin display_path:
+    "." & $DirSep & display_path
+  else:
+    display_path
+
   var lines: seq[Line]
   var match_count = 0
   var hit_limit = false
@@ -725,7 +732,7 @@ proc search_file(display_path: string, full_path: string, spec: QuerySpec, param
   if match_count == 0:
     return (false, Result(), false)
 
-  return (true, Result(path: out_path, full_path: full_path, match_count: match_count, lines: lines), hit_limit)
+  return (true, Result(path: out_path, match_count: match_count, lines: lines), hit_limit)
 
 # Process a batch of files on a worker thread, stopping early when max_results is reached
 proc process_file_batch(files: seq[PathPair], pool: ptr WorkPool, spec: QuerySpec,
@@ -1060,32 +1067,6 @@ proc highlight_text(text: string, spec: QuerySpec): string =
   except RegexError:
     return text
 
-# Encode a local absolute filesystem path as a file:// URI
-proc file_uri(full_path: string): string =
-  var p = full_path
-
-  when defined(windows):
-    p = p.replace('\\', '/')
-
-    if p.len > 0 and p[0] != '/':
-      p = "/" & p
-
-  result = newStringOfCap(p.len + 16)
-  result.add("file://")
-
-  for i, c in p:
-    let is_win_drive_colon = when defined(windows): i == 2 and c == ':' else: false
-
-    if c in {'A'..'Z', 'a'..'z', '0'..'9', '-', '.', '_', '~', '/'} or is_win_drive_colon:
-      result.add(c)
-    else:
-      result.add('%')
-      result.add(toHex(ord(c), 2))
-
-# Wrap text in an OSC 8 terminal hyperlink pointing to a local file
-proc file_hyperlink(full_path: string, text: string): string =
-  return &"\x1b]8;;{file_uri(full_path)}\x1b\\{text}\x1b]8;;\x1b\\"
-
 # Format the search results into printable lines
 proc format_results(output: SearchOutput, spec: QuerySpec, duration: float): seq[string] =
   let format = not conf.piped and not conf.clean
@@ -1099,7 +1080,7 @@ proc format_results(output: SearchOutput, spec: QuerySpec, duration: float): seq
   for r in output.results:
     # Print header
     let header = if format:
-      file_hyperlink(r.full_path, &"{bold}{green}{r.path}{reset}")
+      &"{bold}{green}{r.path}{reset}"
     else:
       r.path
 
