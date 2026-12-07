@@ -11,3 +11,4 @@ bin           = @["goldie"]
 # Dependencies
 
 requires "nim >= 2.0.0"
+requires "nap >= 6.0.0"

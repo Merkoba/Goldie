@@ -1,5 +1,5 @@
 import std/[os, strformat, terminal]
-import ./nap/nap
+import nap
 
 let version = "3.0.0"
 

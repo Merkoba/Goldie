@@ -2,7 +2,7 @@
 
 ![Goldie](goldie.jpg)
 
-**A fast, multi-threaded recursive text and regex file searcher written in Nim — with zero external Nimble dependencies.**
+**A fast, multi-threaded recursive text and regex file searcher written in Nim.**
 
 Goldie recursively searches directories (or individual files) for literal strings and PCRE regular expressions, automatically skips binary files and noisy build or dependency directories, and outputs clean, colorized terminal results with match highlighting and optional context lines.
 
@@ -16,7 +16,6 @@ Goldie recursively searches directories (or individual files) for literal string
 - **Literal & PCRE Regex Matching** — Fast literal substring search (with a branchless ASCII Boyer-Moore-Horspool fast path for `-i` and Unicode fallback) plus `/pattern/` PCRE regular expressions, including automatic multiline regex detection.
 - **Smart Binary & Component Filtering** — Probes the first `8 KB` of each file for NUL bytes using SIMD `memchr` to skip binary files before reading them into memory, and ignores common noisy paths (`.git`, `node_modules`, `venv`, archives, minified bundles, etc.) by default.
 - **Readable, Pipe-Aware Output** — Colorized file headers, line numbers, reverse-video match highlights, surrounding context (`-A`/`-B`/`-C`), UTF-8-safe truncation of long lines (`200` bytes, windowed around the match), and automatic plain output when stdout is piped.
-- **Zero Nimble Dependencies** — Built solely on the Nim standard library, system PCRE2, and a vendored copy of [`nap`](src/nap) for CLI argument parsing.
 
 ---
 
@@ -204,7 +203,7 @@ I built Goldie because the search tool I used previously occasionally missed res
 
 ## Contributing
 
-Contributions are welcome. The only restriction is that **external Nimble dependencies are not allowed** — any helper libraries should be vendored directly in `src/` rather than declared in `goldie.nimble`. For example, argument parsing is handled by `nap` (which I also wrote), vendored under [`src/nap`](src/nap).
+Contributions are welcome.
 
 ---
 
