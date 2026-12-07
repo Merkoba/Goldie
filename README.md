@@ -35,11 +35,11 @@ goldie "TODO"
 goldie hello world
 
 # Case-insensitive search inside a specific directory or file
-goldie -i -p ~/projects/app "config"
-goldie -p src/goldie.nim "WorkPool"
+goldie -i -p="$HOME/projects/app" "config"
+goldie -p=src/goldie.nim "WorkPool"
 
 # Show 2 lines of context before and after each match
-goldie -C 2 "search_file"
+goldie -C=2 "search_file"
 
 # Search with a PCRE regular expression (wrap query in /.../)
 goldie '/fn\s+\w+\(/'
@@ -51,10 +51,10 @@ goldie '/import .*\nimport /'
 goldie -- --max-results
 
 # List only matching files and match counts, with no result limit
-goldie --only-files -m 0 "return"
+goldie --only-files -m=0 "return"
 
 # Exclude paths or add custom ignore rules (options can be repeated)
-goldie -e tests -e fixtures --ignore-ends .log "error"
+goldie -e=tests -e=fixtures --ignore-ends=.log "error"
 
 # Search everything, including hidden files and ignored directories
 goldie --no-ignore-defaults "secret"
@@ -169,6 +169,14 @@ Or enter the development shell (includes `nim`, `nimble`, and PCRE2):
 git clone https://github.com/madprops/goldie.git
 cd goldie
 nix develop
+```
+
+### With Nimble
+
+Requires **PCRE2** (`libpcre2-8`) installed on your system first (e.g. `pcre2` on Arch, `libpcre2-dev` on Debian/Ubuntu), since Nimble can't install system libraries.
+
+```sh
+nimble install goldie
 ```
 
 ### Arch Linux (AUR)
