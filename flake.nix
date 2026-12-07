@@ -15,37 +15,20 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
       nixpkgsFor = forAllSystems (system: import nixpkgs {inherit system;});
-
-      mkPcre = pkgs: pkgs.stdenv.mkDerivation {
-        pname = "pcre";
-        version = "8.45";
-        src = pkgs.fetchurl {
-          url = "mirror://sourceforge/pcre/pcre/8.45/pcre-8.45.tar.bz2";
-          sha256 = "4dae6fdcd2bb0bb6c37b5f97c33c2be954da743985369cddac3546e3218bffb8";
-        };
-        configureFlags = [
-          "--enable-unicode-properties"
-          "--enable-utf"
-          "--enable-jit"
-        ];
-      };
     in {
       packages = forAllSystems (system:
         let
           pkgs = nixpkgsFor.${system};
-          pcre = mkPcre pkgs;
         in {
           default = pkgs.buildNimPackage {
             pname = "goldie";
             version = "unstable";
             src = ./.;
             buildInputs = [
-              pcre
+              pkgs.pcre2
             ];
             nimFlags = [
               "--opt:speed"
-              "-d:usePcre"
-              "--define:pcreDll:${pcre}/lib/libpcre${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             ];
           };
         });
@@ -53,13 +36,12 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgsFor.${system};
-          pcre = mkPcre pkgs;
         in {
           default = pkgs.mkShell {
             packages = [
               pkgs.nim
               pkgs.nimble
-              pcre
+              pkgs.pcre2
             ];
           };
         });

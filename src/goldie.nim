@@ -1,5 +1,6 @@
-import std/[algorithm, atomics, cpuinfo, locks, monotimes, nre, os, strformat, strutils, terminal, times, unicode]
+import std/[algorithm, atomics, cpuinfo, locks, monotimes, os, strformat, strutils, terminal, times, unicode]
 import config
+import pcre2
 
 when defined(posix):
   import std/posix
@@ -575,12 +576,7 @@ proc extract_context_below(text: string, line_end: int, count: int, preserve_ind
 proc find_next_match(text: string, spec: QuerySpec, pos: int): int {.inline.} =
   if spec.use_regex:
     try:
-      let m = nre.find(text, spec.search_reg, start = pos)
-
-      if m.isSome:
-        return m.get().matchBounds.a
-
-      return -1
+      return find_span(text, spec.search_reg, pos)[0]
     except RegexError:
       return -1
   elif spec.case_insensitive:
@@ -618,8 +614,9 @@ proc search_file(display_path: string, full_path: string, spec: QuerySpec, param
     var counted_until = 0
 
     try:
-      for m in nre.findIter(text, spec.search_reg):
-        let bounds = m.matchBounds
+      for (span_a, span_b) in find_spans(text, spec.search_reg):
+        # Inclusive bounds (b < a for an empty match), as the old nre matchBounds
+        let bounds = (a: span_a, b: span_b - 1)
         let start_byte = bounds.a
 
         if start_byte >= text.len and text.len > 0 and text[^1] == '\n':
@@ -1058,7 +1055,7 @@ proc highlight_text(text: string, spec: QuerySpec): string =
     return highlight_literal(text, spec)
 
   try:
-    return nre.replace(text, spec.highlight_reg, proc(r: string): string =
+    return pcre2.replace(text, spec.highlight_reg, proc(r: string): string =
       if r.len == 0:
         return r
 

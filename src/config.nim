@@ -1,7 +1,7 @@
 import std/[os, strformat, terminal]
 import ./nap/nap
 
-let version = "2.1.0"
+let version = "3.0.0"
 
 # Expand ~ and normalize a user-supplied path without forcing relative display paths to be absolute
 proc resolve_path(path: string): string =

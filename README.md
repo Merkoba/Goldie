@@ -16,7 +16,7 @@ Goldie recursively searches directories (or individual files) for literal string
 - **Literal & PCRE Regex Matching** — Fast literal substring search (with a branchless ASCII Boyer-Moore-Horspool fast path for `-i` and Unicode fallback) plus `/pattern/` PCRE regular expressions, including automatic multiline regex detection.
 - **Smart Binary & Component Filtering** — Probes the first `8 KB` of each file for NUL bytes using SIMD `memchr` to skip binary files before reading them into memory, and ignores common noisy paths (`.git`, `node_modules`, `venv`, archives, minified bundles, etc.) by default.
 - **Readable, Pipe-Aware Output** — Colorized file headers, line numbers, reverse-video match highlights, surrounding context (`-A`/`-B`/`-C`), UTF-8-safe truncation of long lines (`200` bytes, windowed around the match), and automatic plain output when stdout is piped.
-- **Zero Nimble Dependencies** — Built solely on the Nim standard library, system PCRE, and a vendored copy of [`nap`](src/nap) for CLI argument parsing.
+- **Zero Nimble Dependencies** — Built solely on the Nim standard library, system PCRE2, and a vendored copy of [`nap`](src/nap) for CLI argument parsing.
 
 ---
 
@@ -164,7 +164,7 @@ Install into your profile:
 nix profile install github:madprops/goldie
 ```
 
-Or enter the development shell (includes `nim`, `nimble`, and PCRE with JIT & UTF support):
+Or enter the development shell (includes `nim`, `nimble`, and PCRE2):
 
 ```sh
 git clone https://github.com/madprops/goldie.git
@@ -178,7 +178,7 @@ Install via the [AUR (`goldie-git`)](https://aur.archlinux.org/packages/goldie-g
 
 ### Build from Source
 
-Prerequisites: **Nim** (`>= 2.0.0`) and **PCRE** (`libpcre`).
+Prerequisites: **Nim** (`>= 2.0.0`) and **PCRE2** (`libpcre2-8`, e.g. `pcre2` on Arch, `libpcre2-dev` on Debian/Ubuntu).
 
 ```sh
 git clone https://github.com/madprops/goldie.git
